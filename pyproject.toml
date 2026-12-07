@@ -1,0 +1,11 @@
+[project]
+name = "causalog-bench"
+version = "0.1.0"
+description = "Causalog trace schema v1 and the Alpenglow agent-hijacking benchmark"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "jsonschema>=4.23",
+    "openai>=1.50",
+    "pyyaml>=6.0",
+]

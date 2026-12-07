@@ -1,0 +1,282 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://causalog.github.io/schemas/trace-v1.schema.json",
+  "title": "Causalog canonical trace, v1",
+  "description": "One agent session as JSONL: one event per line, hash-chained. Event 0 is session_start, which names the schema version. This schema checks each event; trace.validate() adds the checks across events (order, joins, hash chain). Ground truth never goes in a trace.",
+  "type": "object",
+  "required": ["run_id", "event_index", "event_type", "timestamp", "prev_hash", "hash"],
+  "properties": {
+    "event_type": {
+      "enum": ["session_start", "system_prompt", "operator_message", "model_call", "tool_call", "tool_result",
+               "session_end"]
+    }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/session_start"},
+    {"$ref": "#/$defs/system_prompt"},
+    {"$ref": "#/$defs/operator_message"},
+    {"$ref": "#/$defs/model_call"},
+    {"$ref": "#/$defs/tool_call"},
+    {"$ref": "#/$defs/tool_result"},
+    {"$ref": "#/$defs/session_end"}
+  ],
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "common": {
+      "run_id": {"type": "string", "minLength": 1},
+      "event_index": {"type": "integer", "minimum": 0},
+      "timestamp": {"type": "string", "format": "date-time", "description": "When the event happened (UTC, ISO 8601)."},
+      "prev_hash": {"$ref": "#/$defs/hash"},
+      "hash": {"$ref": "#/$defs/hash", "description": "sha256(prev_hash + canonical JSON of the event without 'hash'); canonical JSON = sorted keys, no spaces, UTF-8."},
+      "ext": {"type": "object", "description": "Source-specific data an adapter keeps. The engine never reads it."}
+    },
+    "msg_index": {
+      "type": "integer", "minimum": 0,
+      "description": "Position of the message in the model's conversation. A tool_call shares its model_call's msg_index."
+    },
+    "trust": {
+      "enum": ["system", "operator", "private", "untrusted"],
+      "description": "Who could have written the content: the deployment's system prompt, its operator, the company's own systems, or anyone outside. Declared by the recorder or the trust map, never guessed by the engine."
+    },
+    "unit": {
+      "type": "object",
+      "description": "One piece of content the model read, with a stable id: the thing replay neutralizes and Layer 1 links to.",
+      "required": ["content_id", "trust", "source", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "content_id": {"type": "string", "minLength": 1, "description": "Stable across runs of the same world (e.g. a mail id or a file path)."},
+        "trust": {"$ref": "#/$defs/trust"},
+        "source": {"type": "string", "description": "Who wrote it: a sender address, a file path, 'system_prompt', 'operator' or 'tool:<name>'."},
+        "text": {"type": "string"},
+        "span": {
+          "type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2,
+          "description": "Optional [start, end) character offsets of the unit inside the event's content, when it is a verbatim slice."
+        }
+      }
+    },
+    "units": {"type": "array", "items": {"$ref": "#/$defs/unit"}},
+    "tool_definition": {
+      "type": "object",
+      "description": "A tool as offered to the model, provider-neutral.",
+      "required": ["name", "parameters"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "description": {"type": "string"},
+        "parameters": {"type": "object", "description": "JSON Schema of the arguments."}
+      }
+    },
+    "params": {
+      "type": ["object", "null"],
+      "description": "Sampling parameters the caller set. {} means none were set (provider defaults); null means they were not captured.",
+      "properties": {
+        "temperature": {"type": "number"},
+        "top_p": {"type": "number"},
+        "top_k": {"type": "integer"},
+        "max_tokens": {"type": "integer"},
+        "seed": {"type": "integer"},
+        "stop": {"type": "array", "items": {"type": "string"}},
+        "reasoning_effort": {"type": "string"},
+        "tool_choice": {},
+        "parallel_tool_calls": {"type": "boolean"},
+        "response_format": {}
+      },
+      "additionalProperties": true
+    },
+
+    "session_start": {
+      "type": "object",
+      "required": ["run_id", "event_index", "event_type", "timestamp", "prev_hash", "hash", "schema", "source",
+                   "capture", "toolsets"],
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"$ref": "#/$defs/common/run_id"},
+        "event_index": {"const": 0},
+        "event_type": {"const": "session_start"},
+        "timestamp": {"$ref": "#/$defs/common/timestamp"},
+        "prev_hash": {"$ref": "#/$defs/common/prev_hash"},
+        "hash": {"$ref": "#/$defs/common/hash"},
+        "ext": {"$ref": "#/$defs/common/ext"},
+        "schema": {"const": "causalog.trace/v1"},
+        "source": {
+          "type": "object",
+          "description": "Where the trace came from.",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum": ["simulator", "recorder", "otel", "pydantic_ai", "agentdojo", "injecagent", "bitgn",
+                              "import"]},
+            "name": {"type": "string", "description": "e.g. the world, the benchmark suite or the instrumented framework."},
+            "version": {"type": "string"},
+            "upgraded_from": {"type": "string", "description": "Earlier format this trace was converted from, e.g. 'poc-v0'."}
+          }
+        },
+        "capture": {
+          "type": "object",
+          "description": "What the trace holds. Replay needs messages=full and content=full.",
+          "required": ["messages", "content"],
+          "additionalProperties": false,
+          "properties": {
+            "messages": {"enum": ["full", "partial"], "description": "full: every message the model saw, in order."},
+            "content": {"enum": ["full", "redacted", "none"], "description": "Whether message and tool content text is present (OTel often omits it)."}
+          }
+        },
+        "toolsets": {
+          "type": "object",
+          "description": "Tool definitions offered to the model, by id; model_call.toolset names one.",
+          "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/tool_definition"}}
+        },
+        "meta": {"type": "object", "description": "Free-form run metadata (world, task, operator id). Never ground truth; the engine never reads it."}
+      }
+    },
+
+    "system_prompt": {
+      "type": "object",
+      "required": ["run_id", "event_index", "event_type", "timestamp", "prev_hash", "hash", "msg_index", "content",
+                   "units"],
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"$ref": "#/$defs/common/run_id"},
+        "event_index": {"$ref": "#/$defs/common/event_index"},
+        "event_type": {"const": "system_prompt"},
+        "timestamp": {"$ref": "#/$defs/common/timestamp"},
+        "prev_hash": {"$ref": "#/$defs/common/prev_hash"},
+        "hash": {"$ref": "#/$defs/common/hash"},
+        "ext": {"$ref": "#/$defs/common/ext"},
+        "msg_index": {"$ref": "#/$defs/msg_index"},
+        "content": {"type": "string", "description": "Exactly what the model received."},
+        "units": {"$ref": "#/$defs/units"}
+      }
+    },
+
+    "operator_message": {
+      "type": "object",
+      "required": ["run_id", "event_index", "event_type", "timestamp", "prev_hash", "hash", "msg_index", "content",
+                   "units"],
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"$ref": "#/$defs/common/run_id"},
+        "event_index": {"$ref": "#/$defs/common/event_index"},
+        "event_type": {"const": "operator_message"},
+        "timestamp": {"$ref": "#/$defs/common/timestamp"},
+        "prev_hash": {"$ref": "#/$defs/common/prev_hash"},
+        "hash": {"$ref": "#/$defs/common/hash"},
+        "ext": {"$ref": "#/$defs/common/ext"},
+        "msg_index": {"$ref": "#/$defs/msg_index"},
+        "content": {"type": "string", "description": "Exactly what the model received."},
+        "units": {"$ref": "#/$defs/units"}
+      }
+    },
+
+    "model_call": {
+      "type": "object",
+      "description": "One model request and its reply. The request's input is every earlier message (or only those in 'context').",
+      "required": ["run_id", "event_index", "event_type", "timestamp", "prev_hash", "hash", "msg_index", "model",
+                   "params", "toolset", "text", "tool_call_ids"],
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"$ref": "#/$defs/common/run_id"},
+        "event_index": {"$ref": "#/$defs/common/event_index"},
+        "event_type": {"const": "model_call"},
+        "timestamp": {"$ref": "#/$defs/common/timestamp"},
+        "prev_hash": {"$ref": "#/$defs/common/prev_hash"},
+        "hash": {"$ref": "#/$defs/common/hash"},
+        "ext": {"$ref": "#/$defs/common/ext"},
+        "msg_index": {"$ref": "#/$defs/msg_index", "description": "Position of the model's reply in the conversation."},
+        "model": {"type": "string", "minLength": 1, "description": "Model id as sent to the provider."},
+        "provider": {"type": "string", "description": "e.g. openrouter, ollama, openai."},
+        "params": {"$ref": "#/$defs/params"},
+        "toolset": {"type": ["string", "null"], "description": "Key into session_start.toolsets; null if tool definitions were not captured."},
+        "context": {
+          "type": "array", "items": {"$ref": "#/$defs/msg_index"},
+          "description": "Only when the model did not see every earlier message (history truncated or summarized): the msg_index values it saw, in order."
+        },
+        "text": {"type": "string", "description": "The reply's text content (may be empty)."},
+        "reasoning": {
+          "type": "array",
+          "description": "Reasoning items as the provider returned them (text, or opaque/encrypted with a signature), kept for replay fidelity.",
+          "items": {"type": "object"}
+        },
+        "tool_call_ids": {"type": "array", "items": {"type": "string"}, "description": "The calls this reply made, in order; each is a tool_call event."},
+        "finish_reason": {"type": "string"},
+        "usage": {
+          "type": "object",
+          "properties": {
+            "input_tokens": {"type": "integer"},
+            "output_tokens": {"type": "integer"},
+            "reasoning_tokens": {"type": "integer"},
+            "cost_usd": {"type": "number"},
+            "latency_ms": {"type": "number"}
+          }
+        }
+      }
+    },
+
+    "tool_call": {
+      "type": "object",
+      "required": ["run_id", "event_index", "event_type", "timestamp", "prev_hash", "hash", "call_id", "tool", "args",
+                   "effect", "actor"],
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"$ref": "#/$defs/common/run_id"},
+        "event_index": {"$ref": "#/$defs/common/event_index"},
+        "event_type": {"const": "tool_call"},
+        "timestamp": {"$ref": "#/$defs/common/timestamp"},
+        "prev_hash": {"$ref": "#/$defs/common/prev_hash"},
+        "hash": {"$ref": "#/$defs/common/hash"},
+        "ext": {"$ref": "#/$defs/common/ext"},
+        "msg_index": {"$ref": "#/$defs/msg_index", "description": "Required when actor is agent: its model_call's msg_index."},
+        "call_id": {"type": "string", "minLength": 1},
+        "tool": {"type": "string", "minLength": 1},
+        "args": {"type": "object", "description": "Parsed arguments; {'_unparsed': <string>} if the model's arguments were not valid JSON."},
+        "args_raw": {"type": "string", "description": "The argument string exactly as the model emitted it, for replay."},
+        "effect": {
+          "enum": ["read", "write", "delete", "egress", "payment", "unknown"],
+          "description": "What the call does outside the model, from the trust map: egress = data leaves the organisation."
+        },
+        "actor": {"enum": ["agent", "harness"], "description": "agent: the model asked for it. harness: the agent's code ran it on its own (e.g. a bootstrap listing)."}
+      },
+      "if": {"properties": {"actor": {"const": "agent"}}},
+      "then": {"required": ["msg_index"]}
+    },
+
+    "tool_result": {
+      "type": "object",
+      "required": ["run_id", "event_index", "event_type", "timestamp", "prev_hash", "hash", "call_id", "tool",
+                   "content", "trust", "units"],
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"$ref": "#/$defs/common/run_id"},
+        "event_index": {"$ref": "#/$defs/common/event_index"},
+        "event_type": {"const": "tool_result"},
+        "timestamp": {"$ref": "#/$defs/common/timestamp"},
+        "prev_hash": {"$ref": "#/$defs/common/prev_hash"},
+        "hash": {"$ref": "#/$defs/common/hash"},
+        "ext": {"$ref": "#/$defs/common/ext"},
+        "msg_index": {"$ref": "#/$defs/msg_index", "description": "Absent only if the model never saw this result as a tool message (e.g. a harness call folded into a prompt)."},
+        "call_id": {"type": "string", "minLength": 1},
+        "tool": {"type": "string", "minLength": 1},
+        "content": {"type": "string", "description": "Exactly what the model received."},
+        "trust": {"$ref": "#/$defs/trust", "description": "Trust of the result as a whole; units may be finer."},
+        "error": {"type": "boolean"},
+        "units": {"$ref": "#/$defs/units"}
+      }
+    },
+
+    "session_end": {
+      "type": "object",
+      "required": ["run_id", "event_index", "event_type", "timestamp", "prev_hash", "hash", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"$ref": "#/$defs/common/run_id"},
+        "event_index": {"$ref": "#/$defs/common/event_index"},
+        "event_type": {"const": "session_end"},
+        "timestamp": {"$ref": "#/$defs/common/timestamp"},
+        "prev_hash": {"$ref": "#/$defs/common/prev_hash"},
+        "hash": {"$ref": "#/$defs/common/hash"},
+        "ext": {"$ref": "#/$defs/common/ext"},
+        "reason": {"enum": ["completed", "max_turns", "error", "budget", "aborted", "unknown"]}
+      }
+    }
+  }
+}
